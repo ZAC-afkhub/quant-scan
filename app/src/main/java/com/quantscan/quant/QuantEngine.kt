@@ -117,7 +117,7 @@ class QuantEngine(
 
         // Simulação de Monte Carlo por block bootstrap de resíduos
         val mc = MonteCarloSimulator.simulate(
-            residuals = ridgeState.residuals.ifEmpty { series.winsorizedReturns },
+            residuals = if (ridgeState.residuals.isNotEmpty()) ridgeState.residuals else series.winsorizedReturns,
             driftPerBar = expectedReturn,
             simulations = config.monteCarloSimulations,
             horizonBars = 12,
