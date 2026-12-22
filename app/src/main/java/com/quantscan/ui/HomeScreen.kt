@@ -28,6 +28,7 @@ import com.quantscan.quant.TradeAction
 @Composable
 fun HomeScreen(
     state: MainUiState,
+    onToggleAutoTrading: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTutorial: () -> Unit,
@@ -81,9 +82,32 @@ fun HomeScreen(
             )
             MetricRow(label = "Motor quantitativo", value = state.engineStatus)
             MetricRow(
+                label = "API Wallet",
+                value = if (state.hasAgentKey) "Conectada (cifrada)" else "Não configurada",
+                valueColor = if (state.hasAgentKey) QuantColors.Positive else QuantColors.TextSecondary
+            )
+            MetricRow(
                 label = "Gerenciamento de risco",
                 value = if (state.killSwitchActive) "KILL SWITCH ATIVO" else "Ativo (Kelly ${MathUtils.formatDecimal(state.config.kellyFraction * 100, 0)}%)",
                 valueColor = if (state.killSwitchActive) QuantColors.Negative else QuantColors.Positive
+            )
+        }
+
+        // Botão principal de operação automática (Iniciar / Pausar Bot)
+        Button(
+            onClick = onToggleAutoTrading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.isAutoTrading) QuantColors.Negative else QuantColors.Positive
+            )
+        ) {
+            Text(
+                text = if (state.isAutoTrading) "PAUSAR BOT AUTOMÁTICO" else "INICIAR BOT AUTOMÁTICO",
+                color = if (state.isAutoTrading) QuantColors.TextPrimary else QuantColors.Background,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
             )
         }
 

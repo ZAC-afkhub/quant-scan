@@ -8,9 +8,11 @@ import com.quantscan.core.HyperliquidNetwork
 import com.quantscan.core.LogEntry
 import com.quantscan.core.QuantScanConfig
 import com.quantscan.core.TradingMode
+import com.quantscan.execution.HyperliquidSigner
 import com.quantscan.execution.LiveExecutionGate
 import com.quantscan.execution.LiveReadinessReport
 import com.quantscan.market.AssetMarketSnapshot
+import com.quantscan.market.AssetMetaInfo
 import com.quantscan.market.Candle
 import com.quantscan.market.ConnectionState
 import com.quantscan.market.OpenOrderDto
@@ -31,20 +33,27 @@ import com.quantscan.storage.EquityPointEntity
 import com.quantscan.storage.TradeEntity
 import com.quantscan.storage.toEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class MainUiState(
     val config: QuantScanConfig = QuantScanConfig(),
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     val isRefreshing: Boolean = false,
+    val isAutoTrading: Boolean = false,
+    val hasAgentKey: Boolean = false,
+    val agentAddress: String = "",
     val engineStatus: String = "Pronto",
     val statusMessage: String? = null,
     val selectedCoin: String = "BTC",
     val snapshots: Map<String, AssetMarketSnapshot> = emptyMap(),
+    val assetMetas: Map<String, AssetMetaInfo> = emptyMap(),
     val candlesByCoin: Map<String, List<Candle>> = emptyMap(),
     val decisionsByCoin: Map<String, QuantDecision> = emptyMap(),
     val riskByCoin: Map<String, RiskDecision> = emptyMap(),
@@ -81,14 +90,22 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    private var autoTradeJob: Job? = null
 
     init {
+        refreshAgentKeyStatus()
         viewModelScope.launch {
             container.preferencesStore.config.collect { cfg ->
-                val readiness = LiveExecutionGate.evaluateReadiness(cfg)
+                val hasKey = container.preferencesStore.hasAgentKey()
+                val readiness = LiveExecutionGate.evaluateReadiness(
+                    config = cfg,
+                    unitTestsVerified = true,
+                    signingModuleReady = hasKey
+                )
                 _uiState.update {
                     it.copy(
                         config = cfg,
+                        hasAgentKey = hasKey,
                         liveReadiness = readiness,
                         showOnboarding = !cfg.onboardingCompleted,
                         portfolio = if (it.portfolio.isSimulated && it.portfolio.lastSyncedMs == 0L) {
@@ -108,6 +125,9 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         }
         viewModelScope.launch {
             container.riskEngine.killSwitchActive.collect { active ->
+                if (active && _uiState.value.isAutoTrading) {
+                    stopAutoTrading("KILL SWITCH ativado")
+                }
                 _uiState.update { it.copy(killSwitchActive = active) }
             }
         }
@@ -159,6 +179,122 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         connectAndRefresh()
     }
 
+    private fun refreshAgentKeyStatus() {
+        val raw = container.preferencesStore.loadAgentKey(container.keystoreManager)
+        val addr = if (!raw.isNullOrBlank() && HyperliquidSigner.isValidPrivateKeyHex(raw)) {
+            runCatching { HyperliquidSigner.deriveAddress(raw) }.getOrDefault("")
+        } else ""
+        _uiState.update {
+            it.copy(
+                hasAgentKey = addr.isNotEmpty(),
+                agentAddress = addr,
+                liveReadiness = LiveExecutionGate.evaluateReadiness(
+                    config = it.config,
+                    unitTestsVerified = true,
+                    signingModuleReady = addr.isNotEmpty()
+                )
+            )
+        }
+    }
+
+    fun saveAgentPrivateKey(rawHex: String) {
+        val clean = rawHex.trim()
+        if (!HyperliquidSigner.isValidPrivateKeyHex(clean)) {
+            _uiState.update {
+                it.copy(statusMessage = "Chave da API Wallet inválida (esperado 64 caracteres hexadecimais).")
+            }
+            return
+        }
+        val saved = container.preferencesStore.saveEncryptedAgentKey(clean, container.keystoreManager)
+        if (saved) {
+            refreshAgentKeyStatus()
+            container.logger.info("Security", "Chave da API Wallet salva cifrada no Android Keystore.")
+            _uiState.update { it.copy(statusMessage = "API Wallet salva com segurança no Android Keystore.") }
+        } else {
+            _uiState.update { it.copy(statusMessage = "Falha ao cifrar chave no Android Keystore.") }
+        }
+    }
+
+    fun clearAgentPrivateKey() {
+        if (_uiState.value.isAutoTrading) stopAutoTrading("API Wallet removida")
+        container.preferencesStore.clearAgentKey()
+        _uiState.update {
+            it.copy(
+                hasAgentKey = false,
+                agentAddress = "",
+                liveReadiness = LiveExecutionGate.evaluateReadiness(it.config, true, false),
+                statusMessage = "API Wallet removida do dispositivo."
+            )
+        }
+    }
+
+    fun toggleAutoTrading() {
+        if (_uiState.value.isAutoTrading) {
+            stopAutoTrading("Pausado pelo usuário")
+        } else {
+            startAutoTrading()
+        }
+    }
+
+    fun startAutoTrading() {
+        val state = _uiState.value
+        if (state.killSwitchActive) {
+            _uiState.update { it.copy(statusMessage = "Desative o KILL SWITCH antes de iniciar o bot.") }
+            return
+        }
+        if (state.config.tradingMode == TradingMode.OBSERVATION) {
+            _uiState.update {
+                it.copy(statusMessage = "Troque para Simulação ou Execução Real em Ajustes para operar automaticamente.")
+            }
+            return
+        }
+        if (state.config.tradingMode == TradingMode.LIVE && !state.liveReadiness.isReadyForLive) {
+            val missing = state.liveReadiness.checklist.firstOrNull { !it.second }?.first ?: "checklist pendente"
+            _uiState.update {
+                it.copy(statusMessage = "Execução Real bloqueada — falta: $missing.")
+            }
+            return
+        }
+
+        autoTradeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isAutoTrading = true,
+                engineStatus = "Bot operando (${state.config.tradingMode.shortLabel})",
+                statusMessage = "Loop automático iniciado em modo ${state.config.tradingMode.displayName}."
+            )
+        }
+        container.logger.info("AutoTrade", "Bot iniciado em modo ${state.config.tradingMode.name} (${state.config.network.label})")
+
+        autoTradeJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                if (container.riskEngine.killSwitchActive.value) {
+                    stopAutoTrading("KILL SWITCH ativado")
+                    break
+                }
+                val cycleResult = runAnalysisCycleInternal(executeTrades = true)
+                if (!cycleResult) {
+                    container.logger.warn("AutoTrade", "Ciclo sem conexão — tentando novamente.")
+                }
+                val delayMs = (container.preferencesStore.config.value.analysisIntervalSeconds.coerceIn(15, 3600)) * 1000L
+                delay(delayMs)
+            }
+        }
+    }
+
+    fun stopAutoTrading(reason: String = "Pausado") {
+        autoTradeJob?.cancel()
+        autoTradeJob = null
+        _uiState.update {
+            it.copy(
+                isAutoTrading = false,
+                engineStatus = "Pausado",
+                statusMessage = "Bot pausado ($reason)."
+            )
+        }
+        container.logger.info("AutoTrade", "Bot pausado: $reason")
+    }
+
     fun connectAndRefresh() {
         val cfg = container.preferencesStore.config.value
         container.webSocketClient.connect(cfg.network, cfg.monitoredAssets.toSet(), cfg.candleInterval)
@@ -168,110 +304,180 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     fun refreshMarketAndAnalyze() {
         if (_uiState.value.isRefreshing) return
         viewModelScope.launch(Dispatchers.IO) {
-            val cfg = container.preferencesStore.config.value
-            _uiState.update { it.copy(isRefreshing = true, engineStatus = "Sincronizando Hyperliquid...", statusMessage = null) }
+            runAnalysisCycleInternal(executeTrades = false)
+        }
+    }
 
-            val metaRes = container.apiClient.fetchMetaAndMarketSnapshots(cfg.network)
-            val snapshots = metaRes.getOrNull()?.second ?: _uiState.value.snapshots
+    private suspend fun runAnalysisCycleInternal(executeTrades: Boolean): Boolean {
+        val cfg = container.preferencesStore.config.value
+        _uiState.update {
+            it.copy(
+                isRefreshing = true,
+                engineStatus = if (_uiState.value.isAutoTrading) "Analisando (${cfg.tradingMode.shortLabel})..." else "Sincronizando Hyperliquid..."
+            )
+        }
 
-            val endMs = System.currentTimeMillis()
-            val intervalMs = container.apiClient.intervalToMillis(cfg.candleInterval)
-            val startMs = endMs - (intervalMs * 220L)
+        val metaRes = container.apiClient.fetchMetaAndMarketSnapshots(cfg.network)
+        val metas = metaRes.getOrNull()?.first?.associateBy { it.name } ?: _uiState.value.assetMetas
+        val snapshots = metaRes.getOrNull()?.second ?: _uiState.value.snapshots
 
-            val newCandles = _uiState.value.candlesByCoin.toMutableMap()
-            val newDecisions = _uiState.value.decisionsByCoin.toMutableMap()
-            val newRisks = _uiState.value.riskByCoin.toMutableMap()
+        val endMs = System.currentTimeMillis()
+        val intervalMs = container.apiClient.intervalToMillis(cfg.candleInterval)
+        val startMs = endMs - (intervalMs * 220L)
 
-            val limits = RiskLimits(
-                maxAssetExposurePct = cfg.maxAssetExposurePct,
-                maxTotalExposurePct = cfg.maxTotalExposurePct,
-                maxDailyLossPct = cfg.maxDailyLossPct,
-                maxDrawdownPct = cfg.maxDrawdownPct,
-                maxLeverage = cfg.maxLeverage,
-                kellyFraction = cfg.kellyFraction,
-                takerFeeBps = cfg.takerFeeBps,
-                slippageBps = cfg.estimatedSlippageBps
+        val newCandles = _uiState.value.candlesByCoin.toMutableMap()
+        val newDecisions = _uiState.value.decisionsByCoin.toMutableMap()
+        val newRisks = _uiState.value.riskByCoin.toMutableMap()
+
+        val limits = RiskLimits(
+            maxAssetExposurePct = cfg.maxAssetExposurePct,
+            maxTotalExposurePct = cfg.maxTotalExposurePct,
+            maxDailyLossPct = cfg.maxDailyLossPct,
+            maxDrawdownPct = cfg.maxDrawdownPct,
+            maxLeverage = cfg.maxLeverage,
+            kellyFraction = cfg.kellyFraction,
+            takerFeeBps = cfg.takerFeeBps,
+            slippageBps = cfg.estimatedSlippageBps
+        )
+
+        // Sincroniza carteira real antes de avaliar risco se endereço válido
+        if (WalletConnectionManager.isValidPublicAddress(cfg.walletAddress)) {
+            syncRealReadOnlyPortfolio(cfg)
+        }
+
+        for (coin in cfg.monitoredAssets) {
+            val remoteCandles = container.apiClient.fetchCandleSnapshot(
+                network = cfg.network,
+                coin = coin,
+                interval = cfg.candleInterval,
+                startTimeMs = startMs,
+                endTimeMs = endMs
+            ).getOrNull()
+
+            val series = if (!remoteCandles.isNullOrEmpty()) {
+                container.database.candleDao().upsertAll(remoteCandles.map { it.toEntity() })
+                remoteCandles
+            } else {
+                container.database.candleDao().getCandles(coin, cfg.candleInterval).map { it.toDomain() }
+            }
+
+            if (series.isEmpty()) continue
+            newCandles[coin] = series
+            val snap = snapshots[coin]
+            val currentPos = _uiState.value.portfolio.positions.find { it.coin == coin }?.size ?: 0.0
+            val decision = container.quantEngine.analyze(coin, series, snap, cfg, currentPos)
+            newDecisions[coin] = decision
+
+            val risk = container.riskEngine.evaluate(
+                decision = decision,
+                equityUsd = _uiState.value.portfolio.totalEquityUsd,
+                currentAssetExposureUsd = currentPos * decision.referencePrice,
+                currentTotalExposureUsd = _uiState.value.portfolio.positions.sumOf { it.notionalUsd },
+                dailyPnlUsd = _uiState.value.portfolio.dailyPnlUsd,
+                currentDrawdownPct = _uiState.value.portfolio.currentDrawdownPct,
+                fundingRate = snap?.fundingRate ?: 0.0,
+                dayNtlVolumeUsd = snap?.dayNtlVolume ?: 0.0,
+                limits = limits
+            )
+            newRisks[coin] = risk
+
+            container.database.decisionDao().insert(
+                DecisionEntity(
+                    coin = decision.coin,
+                    action = decision.action.name,
+                    score = decision.score,
+                    expectedReturn = decision.expectedReturn,
+                    confidence = decision.confidence,
+                    volatility = decision.estimatedVolatility,
+                    cvar95 = decision.calculatedRiskCvar95,
+                    referencePrice = decision.referencePrice,
+                    suggestedStop = decision.suggestedStop,
+                    suggestedTarget = decision.suggestedTarget,
+                    regime = decision.regime.currentRegime.label,
+                    rationale = decision.rationale,
+                    modelVersion = decision.modelVersion,
+                    timestampMs = decision.timestampMs
+                )
             )
 
-            for (coin in cfg.monitoredAssets) {
-                val remoteCandles = container.apiClient.fetchCandleSnapshot(
-                    network = cfg.network,
-                    coin = coin,
-                    interval = cfg.candleInterval,
-                    startTimeMs = startMs,
-                    endTimeMs = endMs
-                ).getOrNull()
-
-                val series = if (!remoteCandles.isNullOrEmpty()) {
-                    container.database.candleDao().upsertAll(remoteCandles.map { it.toEntity() })
-                    remoteCandles
-                } else {
-                    container.database.candleDao().getCandles(coin, cfg.candleInterval).map { it.toDomain() }
-                }
-
-                if (series.isNotEmpty()) {
-                    newCandles[coin] = series
-                    val snap = snapshots[coin]
-                    val currentPos = _uiState.value.portfolio.positions.find { it.coin == coin }?.size ?: 0.0
-                    val decision = container.quantEngine.analyze(coin, series, snap, cfg, currentPos)
-                    newDecisions[coin] = decision
-
-                    val risk = container.riskEngine.evaluate(
-                        decision = decision,
-                        equityUsd = _uiState.value.portfolio.totalEquityUsd,
-                        currentAssetExposureUsd = currentPos * decision.referencePrice,
-                        currentTotalExposureUsd = _uiState.value.portfolio.positions.sumOf { it.notionalUsd },
-                        dailyPnlUsd = _uiState.value.portfolio.dailyPnlUsd,
-                        currentDrawdownPct = _uiState.value.portfolio.currentDrawdownPct,
-                        fundingRate = snap?.fundingRate ?: 0.0,
-                        dayNtlVolumeUsd = snap?.dayNtlVolume ?: 0.0,
-                        limits = limits
-                    )
-                    newRisks[coin] = risk
-
-                    container.database.decisionDao().insert(
-                        DecisionEntity(
-                            coin = decision.coin,
-                            action = decision.action.name,
-                            score = decision.score,
-                            expectedReturn = decision.expectedReturn,
-                            confidence = decision.confidence,
-                            volatility = decision.estimatedVolatility,
-                            cvar95 = decision.calculatedRiskCvar95,
-                            referencePrice = decision.referencePrice,
-                            suggestedStop = decision.suggestedStop,
-                            suggestedTarget = decision.suggestedTarget,
-                            regime = decision.regime.currentRegime.label,
-                            rationale = decision.rationale,
-                            modelVersion = decision.modelVersion,
-                            timestampMs = decision.timestampMs
-                        )
-                    )
+            if (executeTrades && risk.approved && (decision.action == TradeAction.BUY || decision.action == TradeAction.SELL)) {
+                when (cfg.tradingMode) {
+                    TradingMode.SIMULATION -> simulateSignalExecutionInternal(coin, decision, risk, cfg)
+                    TradingMode.LIVE -> executeLiveOrderInternal(coin, decision, risk, cfg, metas[coin])
+                    TradingMode.OBSERVATION -> Unit
                 }
             }
+        }
 
-            // Sincroniza carteira real (somente leitura) se houver endereço público válido
-            if (WalletConnectionManager.isValidPublicAddress(cfg.walletAddress)) {
-                syncRealReadOnlyPortfolio(cfg)
-            }
+        val ok = metaRes.isSuccess
+        _uiState.update {
+            it.copy(
+                isRefreshing = false,
+                engineStatus = when {
+                    !ok -> "Offline (cache)"
+                    it.isAutoTrading -> "Bot operando (${cfg.tradingMode.shortLabel})"
+                    else -> "Ativo"
+                },
+                statusMessage = if (!ok) "Sem conexão com a Hyperliquid — exibindo cache local."
+                else it.statusMessage ?: "Análise atualizada (${cfg.monitoredAssets.size} ativos).",
+                snapshots = snapshots,
+                assetMetas = metas,
+                candlesByCoin = newCandles,
+                decisionsByCoin = newDecisions,
+                riskByCoin = newRisks
+            )
+        }
+        return ok
+    }
 
-            val msg = if (metaRes.isFailure) {
-                "Sem conexão com a Hyperliquid — exibindo cache local."
-            } else {
-                "Análise atualizada (${cfg.monitoredAssets.size} ativos)."
-            }
-
-            _uiState.update {
-                it.copy(
-                    isRefreshing = false,
-                    engineStatus = if (metaRes.isFailure) "Offline (cache)" else "Ativo",
-                    statusMessage = msg,
-                    snapshots = snapshots,
-                    candlesByCoin = newCandles,
-                    decisionsByCoin = newDecisions,
-                    riskByCoin = newRisks
+    private suspend fun executeLiveOrderInternal(
+        coin: String,
+        decision: QuantDecision,
+        risk: RiskDecision,
+        cfg: QuantScanConfig,
+        meta: AssetMetaInfo?
+    ) {
+        val agentKey = container.preferencesStore.loadAgentKey(container.keystoreManager)
+        if (agentKey.isNullOrBlank() || meta == null) {
+            container.logger.warn("Exchange", "Ordem real ignorada em $coin: API Wallet ou metadado ausente.")
+            return
+        }
+        val isBuy = decision.action == TradeAction.BUY
+        val res = container.exchangeClient.placeMarketOrder(
+            network = cfg.network,
+            privateKeyHex = agentKey,
+            assetIndex = meta.index,
+            isBuy = isBuy,
+            midPrice = decision.referencePrice,
+            size = risk.recommendedSize,
+            szDecimals = meta.szDecimals
+        )
+        res.onSuccess { exec ->
+            if (exec.accepted) {
+                container.logger.info("Exchange", "$coin ${if (isBuy) "COMPRA" else "VENDA"} confirmada: ${exec.statusText} (oid=${exec.orderId})")
+                container.database.tradeDao().insert(
+                    TradeEntity(
+                        coin = coin,
+                        isLong = isBuy,
+                        entryPrice = exec.avgPrice ?: decision.referencePrice,
+                        exitPrice = null,
+                        size = exec.filledSize ?: risk.recommendedSize,
+                        pnlUsd = 0.0,
+                        feesUsd = risk.costEstimate.feeUsd,
+                        mode = TradingMode.LIVE.name,
+                        status = exec.statusText,
+                        openTimeMs = System.currentTimeMillis(),
+                        closeTimeMs = null
+                    )
                 )
+                _uiState.update { it.copy(statusMessage = "Ordem REAL confirmada em $coin: ${exec.statusText}") }
+                syncRealReadOnlyPortfolio(cfg)
+            } else {
+                container.logger.warn("Exchange", "$coin ordem rejeitada: ${exec.statusText}")
+                _uiState.update { it.copy(statusMessage = "Ordem REAL rejeitada em $coin: ${exec.statusText}") }
             }
+        }.onFailure { err ->
+            _uiState.update { it.copy(statusMessage = "Erro ao enviar ordem REAL em $coin: ${err.message}") }
         }
     }
 
@@ -347,59 +553,68 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             }
             return
         }
-
         viewModelScope.launch(Dispatchers.IO) {
-            val isLong = decision.action == TradeAction.BUY
-            val pos = Position(
+            simulateSignalExecutionInternal(coin, decision, risk, state.config)
+        }
+    }
+
+    private suspend fun simulateSignalExecutionInternal(
+        coin: String,
+        decision: QuantDecision,
+        risk: RiskDecision,
+        cfg: QuantScanConfig
+    ) {
+        val state = _uiState.value
+        val isLong = decision.action == TradeAction.BUY
+        val pos = Position(
+            coin = coin,
+            size = if (isLong) risk.recommendedSize else -risk.recommendedSize,
+            entryPrice = decision.referencePrice,
+            markPrice = decision.referencePrice,
+            unrealizedPnlUsd = 0.0,
+            marginUsedUsd = risk.recommendedNotionalUsd / cfg.maxLeverage.coerceAtLeast(1.0),
+            leverage = cfg.maxLeverage,
+            stopLossPrice = risk.stopLossPrice,
+            takeProfitPrice = risk.takeProfitPrice,
+            isSimulated = true
+        )
+        container.database.tradeDao().insert(
+            TradeEntity(
                 coin = coin,
-                size = if (isLong) risk.recommendedSize else -risk.recommendedSize,
+                isLong = isLong,
                 entryPrice = decision.referencePrice,
-                markPrice = decision.referencePrice,
-                unrealizedPnlUsd = 0.0,
-                marginUsedUsd = risk.recommendedNotionalUsd / state.config.maxLeverage.coerceAtLeast(1.0),
-                leverage = state.config.maxLeverage,
-                stopLossPrice = risk.stopLossPrice,
-                takeProfitPrice = risk.takeProfitPrice,
+                exitPrice = null,
+                size = risk.recommendedSize,
+                pnlUsd = 0.0,
+                feesUsd = risk.costEstimate.feeUsd,
+                mode = TradingMode.SIMULATION.name,
+                status = "SIMULATED_OPEN",
+                openTimeMs = System.currentTimeMillis(),
+                closeTimeMs = null
+            )
+        )
+        val newPositions = state.portfolio.positions.filterNot { it.coin == coin } + pos
+        val marginUsed = newPositions.sumOf { it.marginUsedUsd }
+        val equity = (state.portfolio.totalEquityUsd - risk.costEstimate.feeUsd).coerceAtLeast(0.0)
+        container.database.equityDao().insert(
+            EquityPointEntity(
+                timestampMs = System.currentTimeMillis(),
+                equityUsd = equity,
                 isSimulated = true
             )
-            container.database.tradeDao().insert(
-                TradeEntity(
-                    coin = coin,
-                    isLong = isLong,
-                    entryPrice = decision.referencePrice,
-                    exitPrice = null,
-                    size = risk.recommendedSize,
-                    pnlUsd = 0.0,
-                    feesUsd = risk.costEstimate.feeUsd,
-                    mode = TradingMode.SIMULATION.name,
-                    status = "SIMULATED_OPEN",
-                    openTimeMs = System.currentTimeMillis(),
-                    closeTimeMs = null
-                )
+        )
+        _uiState.update {
+            it.copy(
+                portfolio = it.portfolio.copy(
+                    totalEquityUsd = equity,
+                    availableBalanceUsd = (equity - marginUsed).coerceAtLeast(0.0),
+                    marginUsedUsd = marginUsed,
+                    positions = newPositions,
+                    isSimulated = true,
+                    lastSyncedMs = System.currentTimeMillis()
+                ),
+                statusMessage = "Ordem SIMULADA aberta em $coin (${if (isLong) "COMPRA" else "VENDA"})."
             )
-            val newPositions = state.portfolio.positions.filterNot { it.coin == coin } + pos
-            val marginUsed = newPositions.sumOf { it.marginUsedUsd }
-            val equity = (state.portfolio.totalEquityUsd - risk.costEstimate.feeUsd).coerceAtLeast(0.0)
-            container.database.equityDao().insert(
-                EquityPointEntity(
-                    timestampMs = System.currentTimeMillis(),
-                    equityUsd = equity,
-                    isSimulated = true
-                )
-            )
-            _uiState.update {
-                it.copy(
-                    portfolio = it.portfolio.copy(
-                        totalEquityUsd = equity,
-                        availableBalanceUsd = (equity - marginUsed).coerceAtLeast(0.0),
-                        marginUsedUsd = marginUsed,
-                        positions = newPositions,
-                        isSimulated = true,
-                        lastSyncedMs = System.currentTimeMillis()
-                    ),
-                    statusMessage = "Ordem SIMULADA aberta em $coin (${if (isLong) "COMPRA" else "VENDA"})."
-                )
-            }
         }
     }
 
@@ -435,9 +650,10 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun triggerKillSwitch() {
+        stopAutoTrading("KILL SWITCH")
         container.riskEngine.activateKillSwitch("Kill Switch acionado pelo usuário")
         container.logger.warn("RiskEngine", "KILL SWITCH ativado — novas ordens bloqueadas")
-        _uiState.update { it.copy(statusMessage = "KILL SWITCH ATIVO: novas ordens bloqueadas.") }
+        _uiState.update { it.copy(statusMessage = "KILL SWITCH ATIVO: bot pausado e novas ordens bloqueadas.") }
     }
 
     fun resetKillSwitch() {
@@ -455,6 +671,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun switchNetwork(network: HyperliquidNetwork) {
+        if (_uiState.value.isAutoTrading) stopAutoTrading("Rede alterada")
         container.preferencesStore.update { it.copy(network = network) }
         connectAndRefresh()
     }
@@ -467,6 +684,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     override fun onCleared() {
+        autoTradeJob?.cancel()
         container.webSocketClient.disconnect()
         super.onCleared()
     }

@@ -1,6 +1,7 @@
 package com.quantscan.core
 
 import android.content.Context
+import com.quantscan.execution.HyperliquidExchangeClient
 import com.quantscan.market.HyperliquidApiClient
 import com.quantscan.market.HyperliquidWebSocketClient
 import com.quantscan.quant.QuantEngine
@@ -38,6 +39,7 @@ class AppContainer(context: Context) {
     }
 
     val apiClient: HyperliquidApiClient = HyperliquidApiClient(logger = logger)
+    val exchangeClient: HyperliquidExchangeClient = HyperliquidExchangeClient(logger = logger)
     val webSocketClient: HyperliquidWebSocketClient = HyperliquidWebSocketClient(logger = logger)
     val quantEngine: QuantEngine = QuantEngine()
     val riskEngine: RiskEngine = RiskEngine()

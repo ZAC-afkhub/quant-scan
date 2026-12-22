@@ -65,7 +65,7 @@ fun QuantScanApp(viewModel: MainViewModel) {
             title = { Text("Acionar KILL SWITCH?", color = QuantColors.Negative, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Isso bloqueará imediatamente novas ordens em todos os modos até redefinição manual nas configurações.",
+                    "Isso pausará o bot automático e bloqueará imediatamente novas ordens até redefinição manual nas configurações.",
                     color = QuantColors.TextPrimary
                 )
             },
@@ -138,6 +138,7 @@ fun QuantScanApp(viewModel: MainViewModel) {
             when (currentTab) {
                 AppTab.HOME -> HomeScreen(
                     state = state,
+                    onToggleAutoTrading = { viewModel.toggleAutoTrading() },
                     onRefresh = { viewModel.refreshMarketAndAnalyze() },
                     onOpenSettings = { currentTab = AppTab.SETTINGS },
                     onOpenTutorial = { showManualGuide = true },
@@ -165,6 +166,8 @@ fun QuantScanApp(viewModel: MainViewModel) {
                     state = state,
                     onUpdateConfig = { viewModel.updateConfig(it) },
                     onSwitchNetwork = { viewModel.switchNetwork(it) },
+                    onSaveAgentKey = { viewModel.saveAgentPrivateKey(it) },
+                    onClearAgentKey = { viewModel.clearAgentPrivateKey() },
                     onClearOldData = { viewModel.clearOldData() },
                     onResetKillSwitch = { viewModel.resetKillSwitch() }
                 )

@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.quantscan.core.HyperliquidNetwork
@@ -38,11 +39,14 @@ fun SettingsScreen(
     state: MainUiState,
     onUpdateConfig: ((QuantScanConfig) -> QuantScanConfig) -> Unit,
     onSwitchNetwork: (HyperliquidNetwork) -> Unit,
+    onSaveAgentKey: (String) -> Unit,
+    onClearAgentKey: () -> Unit,
     onClearOldData: () -> Unit,
     onResetKillSwitch: () -> Unit
 ) {
     val cfg = state.config
     var walletInput by remember(cfg.walletAddress) { mutableStateOf(cfg.walletAddress) }
+    var agentKeyInput by remember { mutableStateOf("") }
     var assetsInput by remember(cfg.monitoredAssets) { mutableStateOf(cfg.monitoredAssets.joinToString(", ")) }
 
     Column(
@@ -70,7 +74,7 @@ fun SettingsScreen(
             }
             if (!state.liveReadiness.isReadyForLive) {
                 Text(
-                    "Execução Real permanece bloqueada até todos os itens de segurança estarem validados.",
+                    "Para liberar Execução Real, conclua o checklist abaixo (endereço público + API Wallet + confirmações).",
                     fontSize = 11.sp,
                     color = QuantColors.Warning
                 )
@@ -78,7 +82,7 @@ fun SettingsScreen(
         }
 
         QuantCard {
-            Text("Rede Hyperliquid & Carteira (Leitura)", fontWeight = FontWeight.SemiBold, color = QuantColors.TextPrimary)
+            Text("Rede Hyperliquid & Carteira Principal", fontWeight = FontWeight.SemiBold, color = QuantColors.TextPrimary)
             Spacer(modifier = Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HyperliquidNetwork.entries.forEach { net ->
@@ -93,7 +97,7 @@ fun SettingsScreen(
             OutlinedTextField(
                 value = walletInput,
                 onValueChange = { walletInput = it },
-                label = { Text("Endereço público (0x...)") },
+                label = { Text("Endereço público da conta (0x...)") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
@@ -107,6 +111,39 @@ fun SettingsScreen(
                 }
             ) {
                 Text("Salvar Endereço")
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text("API Wallet (Agent Key cifrada)", fontWeight = FontWeight.SemiBold, color = QuantColors.TextPrimary)
+            Text(
+                text = if (state.hasAgentKey) "Ativa: ${WalletConnectionManager.shortAddress(state.agentAddress)}"
+                else "Não configurada — crie uma API Wallet em app.hyperliquid.xyz → Settings → API.",
+                fontSize = 11.sp,
+                color = if (state.hasAgentKey) QuantColors.Positive else QuantColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedTextField(
+                value = agentKeyInput,
+                onValueChange = { agentKeyInput = it },
+                label = { Text("Chave privada da API Wallet (64 hex)") },
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        onSaveAgentKey(agentKeyInput)
+                        agentKeyInput = ""
+                    }
+                ) {
+                    Text("Salvar API Key")
+                }
+                if (state.hasAgentKey) {
+                    OutlinedButton(onClick = onClearAgentKey) {
+                        Text("Remover")
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(WalletConnectionManager.securityNoticePtBr(), fontSize = 11.sp, color = QuantColors.TextSecondary)
