@@ -146,7 +146,7 @@ object HyperliquidSigner {
         return runCatching {
             val n = CURVE_PARAMS.n
             val x = r.add(BigInteger.valueOf((recId / 2).toLong()).multiply(n))
-            val prime = (CURVE_PARAMS.curve as org.bouncycastle.math.ec.ECCurve.Fp).q
+            val prime = CURVE_PARAMS.curve.field.characteristic
             if (x >= prime) return null
 
             val compEnc = ByteArray(33)
